@@ -30,7 +30,7 @@ export default class HideTopBarPreferences extends ExtensionPreferences {
         let settings = this.getSettings();
 
         let builder = new Gtk.Builder();
-        builder.set_translation_domain("hidetopbar@mathieu.bidon.ca");
+        builder.set_translation_domain("hidetopbar@tbang");
         builder.add_from_file(this.path + '/Settings.ui');
 
         /**********************************************************************
