@@ -25,6 +25,7 @@ import Clutter from 'gi://Clutter';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Layout from 'resource:///org/gnome/shell/ui/layout.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 const [major] = Config.PACKAGE_VERSION.split('.');
 const shellVersion = Number.parseInt(major);
@@ -42,6 +43,14 @@ const ShellActionMode = (
 );
 const _searchEntryBin = Main.overview._overview._controls._searchEntryBin;
 
+const SHARED_EDGE_ENTER_PX = 2;
+const SHARED_EDGE_STAY_PX = 4;
+const SHARED_EDGE_DWELL_MS = 450;
+const DND_TOP_EDGE_ENTER_PX = 6;
+const DND_TOP_EDGE_STAY_PX = 10;
+const DND_EDGE_DWELL_MS = 450;
+const DND_HOT_CORNER_EXCLUSION_PX = 80;
+
 export class PanelVisibilityManager {
 
     constructor(settings) {
@@ -58,6 +67,9 @@ export class PanelVisibilityManager {
         this._staticBox = new Clutter.ActorBox();
         this._animationActive = false;
         this._unredirectDisabled = false;
+        this._dndActive = false;
+        this._lastDndX = -1;
+        this._lastDndY = -1;
 
         this._desktopIconsUsableArea = (
             new DesktopIconsIntegration.DesktopIconsUsableAreaClass()
@@ -149,13 +161,16 @@ export class PanelVisibilityManager {
         }
 
         this._animationActive = true;
+        this._updatePanelClip();
         PanelBox.ease({
             y: this._base_y + delta_y,
             duration: animationTime * 1000,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => {
                 this._animationActive = false;
-                if (!this._settings.get_boolean('keep-round-corners')) {
+                this._updatePanelClip();
+                if (!this._settings.get_boolean('keep-round-corners')
+                    || this._hasMonitorAbovePrimary()) {
                     PanelBox.hide();
                 }
                 this._updateHotCorner(true);
@@ -207,7 +222,10 @@ export class PanelVisibilityManager {
                 PanelBox.x = primary.x;
         }
 
+        this._cancelSharedEdgeDwellTimer();
+        this._cancelDndEdgeDwellTimer();
         this._updateHotCorner(false);
+        this._updatePanelClip();
         PanelBox.show();
         this._touchManager?.syncVisibility(false);
         this._setUnredirectDisabled(trigger != "destroy");
@@ -220,6 +238,7 @@ export class PanelVisibilityManager {
               )
           ) {
             PanelBox.y = this._base_y;
+            this._updatePanelClip();
         } else {
             this._animationActive = true;
             PanelBox.ease({
@@ -228,11 +247,14 @@ export class PanelVisibilityManager {
                 mode: Clutter.AnimationMode.EASE_OUT_QUAD,
                 onComplete: () => {
                     this._animationActive = false;
+                    this._updatePanelClip();
                     this._updateStaticBox();
 
                     const mouse = global.get_pointer();
+                    const hovering = this._isHovering(...mouse) ||
+                        (this._dndActive && this._isHovering(this._lastDndX, this._lastDndY));
 
-                    if(!this._isHovering(...mouse))
+                    if(!hovering)
                     {
                         // The cursor has already left the panel, so we can
                         // start hiding the panel immediately.
@@ -302,6 +324,8 @@ export class PanelVisibilityManager {
     }
 
     _handlePointer(x, y) {
+        if (this._dndActive && this._isHovering(this._lastDndX, this._lastDndY))
+            return;
         if(!this._animationActive && !this._isHovering(x, y)) {
             this._handleMenus();
         }
@@ -421,17 +445,371 @@ export class PanelVisibilityManager {
         }
     }
 
+    _getPrimaryMonitor() {
+        return Main.layoutManager.primaryMonitor ?? Main.layoutManager.monitors[0] ?? null;
+    }
+
+    _getMonitorAbovePrimary(primary = this._getPrimaryMonitor()) {
+        if (!primary)
+            return null;
+
+        const monitors = Main.layoutManager.monitors ?? [];
+        for (const m of monitors) {
+            if (!m || m === primary)
+                continue;
+            const touchesTopEdge = Math.abs((m.y + m.height) - primary.y) <= 2;
+            const overlapsHorizontally =
+                m.x < primary.x + primary.width &&
+                m.x + m.width > primary.x;
+            if (touchesTopEdge && overlapsHorizontally)
+                return m;
+        }
+        return null;
+    }
+
+    _hasMonitorAbovePrimary(primary = this._getPrimaryMonitor()) {
+        return this._getMonitorAbovePrimary(primary) !== null;
+    }
+
+    _updatePanelClip() {
+        const primary = this._getPrimaryMonitor();
+        if (this._hasMonitorAbovePrimary(primary) && PanelBox.y < this._base_y) {
+            const clippedTop = this._base_y - PanelBox.y;
+            const visibleHeight = Math.max(0, PanelBox.height - clippedTop);
+            PanelBox.set_clip(0, clippedTop, PanelBox.width, visibleHeight);
+        } else {
+            PanelBox.remove_clip();
+        }
+    }
+
+    _isWindowGrabActive() {
+        if (typeof global.display?.get_grab_op === 'function') {
+            try {
+                if (global.display.get_grab_op() !== Meta.GrabOp.NONE)
+                    return true;
+            } catch (_) {
+                // Ignore if grab op API differs
+            }
+        }
+        return false;
+    }
+
+    _isFileDndActive() {
+        try {
+            const selection = global.display?.get_selection?.();
+            if (!selection)
+                return false;
+            const mimetypes = selection.get_mimetypes(Meta.SelectionType.SELECTION_DND) ?? [];
+            return mimetypes.includes('text/uri-list') ||
+                mimetypes.includes('x-special/gnome-copied-files');
+        } catch (_) {
+            return false;
+        }
+    }
+
+    _startSharedEdgeDwell() {
+        this._stopSharedEdgeDwell();
+        if (!this._cursorTracker)
+            return;
+
+        this._signalsHandler.addWithLabel(
+            'sharedEdgeWatcher',
+            [
+                this._cursorTracker,
+                'position-invalidated',
+                () => this._onSharedEdgePointerMoved(),
+            ],
+        );
+    }
+
+    _cancelSharedEdgeDwellTimer() {
+        this._signalsHandler.disconnectWithLabel('sharedEdgeDwellTimeout');
+    }
+
+    _cancelDndEdgeDwellTimer() {
+        this._signalsHandler.disconnectWithLabel('dndEdgeDwellTimeout');
+    }
+
+    _startDndRevealMonitor() {
+        this._stopDndRevealMonitor();
+
+        this._dndDragMonitor = {
+            dragMotion: (dragEvent) => {
+                this._dndActive = true;
+                this._lastDndX = dragEvent.x;
+                this._lastDndY = dragEvent.y;
+                this._onDndPointerMoved(dragEvent);
+                return DND.DragMotionResult.CONTINUE;
+            },
+            dragDrop: () => {
+                this._onDndEnded();
+                return DND.DragDropResult.CONTINUE;
+            },
+        };
+        DND.addDragMonitor(this._dndDragMonitor);
+
+        if (Main.xdndHandler) {
+            this._signalsHandler.addWithLabel(
+                'dndRevealEnd',
+                [
+                    Main.xdndHandler,
+                    'drag-end',
+                    () => this._onDndEnded(),
+                ],
+            );
+        }
+    }
+
+    _onDndEnded() {
+        const wasActive = this._dndActive;
+        this._dndActive = false;
+        this._lastDndX = -1;
+        this._lastDndY = -1;
+        this._cancelDndEdgeDwellTimer();
+        if (wasActive && !this._panelIsHidden() && !this._animationActive) {
+            const mouse = global.get_pointer();
+            if (!this._isHovering(...mouse))
+                this._handleMenus();
+        }
+    }
+
+    _stopDndRevealMonitor() {
+        this._dndActive = false;
+        this._lastDndX = -1;
+        this._lastDndY = -1;
+        this._cancelDndEdgeDwellTimer();
+        this._signalsHandler.disconnectWithLabel('dndRevealEnd');
+        if (this._dndDragMonitor) {
+            DND.removeDragMonitor(this._dndDragMonitor);
+            this._dndDragMonitor = null;
+        }
+    }
+
+    _onDndPointerMoved(dragEvent) {
+        if (
+            !this._panelIsHidden() ||
+            this._animationActive ||
+            Main.overview.visible ||
+            this._isWindowGrabActive() ||
+            !this._isFileDndActive()
+        ) {
+            this._cancelDndEdgeDwellTimer();
+            return;
+        }
+
+        const primary = this._getPrimaryMonitor();
+        if (!primary) {
+            this._cancelDndEdgeDwellTimer();
+            return;
+        }
+
+        if (
+            primary.inFullscreen &&
+            !this._settings.get_boolean('mouse-sensitive-fullscreen-window')
+        ) {
+            this._cancelDndEdgeDwellTimer();
+            return;
+        }
+
+        const x = dragEvent.x;
+        const y = dragEvent.y;
+        const inHorizontalBounds =
+            x >= primary.x && x < primary.x + primary.width;
+        const inLeftHotCorner =
+            this._settings.get_boolean('enable-touch-dnd-hot-corner') &&
+            x <= primary.x + DND_HOT_CORNER_EXCLUSION_PX;
+
+        if (!inHorizontalBounds || inLeftHotCorner) {
+            this._cancelDndEdgeDwellTimer();
+            return;
+        }
+
+        const hasMonitorAbove = this._hasMonitorAbovePrimary(primary);
+        const enterPx = hasMonitorAbove ? SHARED_EDGE_ENTER_PX : DND_TOP_EDGE_ENTER_PX;
+        const stayPx = hasMonitorAbove ? SHARED_EDGE_STAY_PX : DND_TOP_EDGE_STAY_PX;
+        const dwellMs = hasMonitorAbove ? SHARED_EDGE_DWELL_MS : DND_EDGE_DWELL_MS;
+
+        // Require dwelling on the top edge before revealing the topbar so
+        // passing near the top or crossing to an upper monitor never triggers
+        // accidentally.
+        if (this._signalsHandler.has('dndEdgeDwellTimeout')) {
+            const stillInStayStrip =
+                y >= primary.y && y <= primary.y + stayPx;
+            if (!stillInStayStrip)
+                this._cancelDndEdgeDwellTimer();
+            return;
+        }
+
+        if (y < primary.y || y > primary.y + enterPx)
+            return;
+
+        this._signalsHandler.addTimeout(
+            'dndEdgeDwellTimeout',
+            dwellMs,
+            () => {
+                if (
+                    !this._panelIsHidden() ||
+                    this._animationActive ||
+                    Main.overview.visible ||
+                    this._isWindowGrabActive() ||
+                    !this._isFileDndActive()
+                ) {
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                const currentPrimary = this._getPrimaryMonitor();
+                if (!currentPrimary)
+                    return GLib.SOURCE_REMOVE;
+
+                if (
+                    currentPrimary.inFullscreen &&
+                    !this._settings.get_boolean('mouse-sensitive-fullscreen-window')
+                ) {
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                if (!this._dndActive)
+                    return GLib.SOURCE_REMOVE;
+
+                const px = this._lastDndX;
+                const py = this._lastDndY;
+                const currentStayPx = this._hasMonitorAbovePrimary(currentPrimary)
+                    ? SHARED_EDGE_STAY_PX
+                    : DND_TOP_EDGE_STAY_PX;
+                if (
+                    px >= currentPrimary.x &&
+                    px < currentPrimary.x + currentPrimary.width &&
+                    py >= currentPrimary.y &&
+                    py <= currentPrimary.y + currentStayPx
+                ) {
+                    this.show(
+                        this._settings.get_double('animation-time-autohide'),
+                        'dnd-enter'
+                    );
+                }
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
+    _stopSharedEdgeDwell() {
+        this._cancelSharedEdgeDwellTimer();
+        this._signalsHandler.disconnectWithLabel('sharedEdgeWatcher');
+    }
+
+    _onSharedEdgePointerMoved() {
+        if (!this._panelIsHidden() || this._animationActive || Main.overview.visible) {
+            this._cancelSharedEdgeDwellTimer();
+            return;
+        }
+
+        const primary = this._getPrimaryMonitor();
+        if (!primary) {
+            this._cancelSharedEdgeDwellTimer();
+            return;
+        }
+
+        const [x, y] = global.get_pointer();
+        if (this._isWindowGrabActive()) {
+            this._cancelSharedEdgeDwellTimer();
+            return;
+        }
+
+        if (
+            primary.inFullscreen &&
+            !this._settings.get_boolean('mouse-sensitive-fullscreen-window')
+        ) {
+            this._cancelSharedEdgeDwellTimer();
+            return;
+        }
+
+        const inHorizontalBounds =
+            x >= primary.x && x < primary.x + primary.width;
+
+        if (this._signalsHandler.has('sharedEdgeDwellTimeout')) {
+            const stillInStayStrip =
+                inHorizontalBounds &&
+                y >= primary.y &&
+                y <= primary.y + SHARED_EDGE_STAY_PX;
+            if (!stillInStayStrip)
+                this._cancelSharedEdgeDwellTimer();
+            return;
+        }
+
+        const inEnterStrip =
+            inHorizontalBounds &&
+            y >= primary.y &&
+            y <= primary.y + SHARED_EDGE_ENTER_PX;
+        if (!inEnterStrip)
+            return;
+
+        this._signalsHandler.addTimeout(
+            'sharedEdgeDwellTimeout',
+            SHARED_EDGE_DWELL_MS,
+            () => {
+                if (!this._panelIsHidden() || this._animationActive || Main.overview.visible)
+                    return GLib.SOURCE_REMOVE;
+
+                const currentPrimary = this._getPrimaryMonitor();
+                if (!currentPrimary)
+                    return GLib.SOURCE_REMOVE;
+
+                if (
+                    currentPrimary.inFullscreen &&
+                    !this._settings.get_boolean('mouse-sensitive-fullscreen-window')
+                ) {
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                const [px, py] = global.get_pointer();
+                if (this._isWindowGrabActive())
+                    return GLib.SOURCE_REMOVE;
+
+                if (
+                    px >= currentPrimary.x &&
+                    px < currentPrimary.x + currentPrimary.width &&
+                    py >= currentPrimary.y &&
+                    py <= currentPrimary.y + SHARED_EDGE_STAY_PX
+                ) {
+                    this.show(
+                        this._settings.get_double('animation-time-autohide'),
+                        "mouse-enter"
+                    );
+                }
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
     _disablePressureBarrier() {
         this._stopWatchingPointer();
+        this._stopSharedEdgeDwell();
+        this._stopDndRevealMonitor();
+        this._signalsHandler.disconnectWithLabel("panelPressure");
 
         if(this._panelBarrier && this._panelPressure) {
             this._panelPressure.removeBarrier(this._panelBarrier);
             this._panelBarrier.destroy();
             this._panelBarrier = null;
         }
+        if (this._panelPressure) {
+            this._panelPressure.destroy();
+            this._panelPressure = null;
+        }
     }
 
     _initPressureBarrier() {
+        this._startDndRevealMonitor();
+
+        let anchor_y = PanelBox.get_pivot_point()[1],
+            direction = Meta.BarrierDirection.POSITIVE_Y;
+        if (anchor_y >= 0 && this._hasMonitorAbovePrimary()) {
+            // Avoid placing a blocking Meta.Barrier on a shared edge with a
+            // monitor stacked above primary; use a non-blocking dwell watcher.
+            this._startSharedEdgeDwell();
+            return;
+        }
+
         this._panelPressure = new Layout.PressureBarrier(
             this._settings.get_int('pressure-threshold'),
             this._settings.get_int('pressure-timeout'),
@@ -443,6 +821,9 @@ export class PanelVisibilityManager {
                 this._panelPressure,
                 'trigger',
                 (barrier) => {
+                    if (this._isWindowGrabActive())
+                        return;
+
                     if (
                         Main.layoutManager.primaryMonitor?.inFullscreen
                         && !this._settings.get_boolean('mouse-sensitive-fullscreen-window')
@@ -456,8 +837,6 @@ export class PanelVisibilityManager {
                 },
             ],
         );
-        let anchor_y = PanelBox.get_pivot_point()[1],
-            direction = Meta.BarrierDirection.POSITIVE_Y;
         if(anchor_y < 0) {
             anchor_y -= PanelBox.height;
             direction = Meta.BarrierDirection.NEGATIVE_Y;
@@ -596,8 +975,14 @@ export class PanelVisibilityManager {
             ],
             [
                 PanelBox,
+                'notify::y',
+                () => this._updatePanelClip()
+            ],
+            [
+                PanelBox,
                 'notify::height',
                 () => {
+                    this._updatePanelClip();
                     this._updateSearchEntryPadding();
                     this._touchManager?.updateGeometry();
                 }
@@ -645,6 +1030,7 @@ export class PanelVisibilityManager {
             this._handleShortcut.bind(this)
         );
 
+        this._updatePanelClip();
         this._updateIntellihideStatus();
     }
 
@@ -678,7 +1064,10 @@ export class PanelVisibilityManager {
             let delta_y = -PanelBox.height;
             if (anchor_y < 0) delta_y = -delta_y;
             PanelBox.y = this._base_y + delta_y;
+            if (this._hasMonitorAbovePrimary(primary))
+                PanelBox.hide();
         }
+        this._updatePanelClip();
 
         this._updateStaticBox();
         this._updateSettingsMouseSensitive();
@@ -700,7 +1089,10 @@ export class PanelVisibilityManager {
                 let delta_y = -PanelBox.height;
                 if (anchor_y < 0) delta_y = -delta_y;
                 PanelBox.y = this._base_y + delta_y;
+                if (this._hasMonitorAbovePrimary(currentPrimary))
+                    PanelBox.hide();
             }
+            this._updatePanelClip();
 
             this._updateStaticBox();
             this._updateSettingsMouseSensitive();
@@ -772,6 +1164,7 @@ export class PanelVisibilityManager {
         Main.panel.toggleQuickSettings = this._oldToggleQuickSettings;
         Main.panel.toggleCalendar = this._oldToggleCalendar;
         this.show(0, "destroy");
+        PanelBox.remove_clip();
         this._setUnredirectDisabled(false);
 
         // The shell disables this extension while the screen is locked. Giving
